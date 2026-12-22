@@ -12,6 +12,7 @@
  */
 
 /* LIBC/STL */
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -108,6 +109,7 @@ bool FixpositionDriver::ConnectTcp(const std::string& ip, const int port) {
 
     if (res != 0) {
         WARNING("Failed connecting to %s: %s", params_.stream_.c_str(), string::StrError(errno).c_str());
+        close(fd);
         return false;
     }
 
@@ -198,37 +200,27 @@ std::size_t FixpositionDriver::Read(uint8_t* buf, const std::size_t size, const 
     }
 
     const int res = poll(poll_fds_.data(), poll_fds_.size(), timeout);
-    // Something's wrong
-    if ((res < 0) && (errno != EINTR)) {
-        WARNING("poll() fail: %s", string::StrError(errno).c_str());
+    if ((res == 0) || ((res < 0) && (errno == EINTR))) {
+        return 0;
     }
-    // We should be able to read some data
-    else if ((poll_fds_[0].revents & POLLIN) != 0) {
-        ssize_t rv = 0;
-        if (serial_) {
-            rv = recv(sensor_fd_, buf, size, MSG_DONTWAIT);
-        } else {
-            rv = read(sensor_fd_, buf, size);
-        }
-        // We have some data
-        if (rv >= 0) {
+
+    if (res < 0) {
+        WARNING("poll() fail: %s", string::StrError(errno).c_str());
+    } else if ((poll_fds_[0].revents & POLLIN) != 0) {
+        const ssize_t rv = serial_ ? recv(sensor_fd_, buf, size, MSG_DONTWAIT) : read(sensor_fd_, buf, size);
+        if ((rv > 0) || (serial_ && (rv == 0))) {
             return rv;
         }
-        // Perhaps a problem
-        else {
-            if (errno == EAGAIN) {
-                return 0;
-            } else {
-                WARNING("read/recv fail: %s", string::StrError(errno).c_str());
-            }
+        if (rv == 0) {
+            WARNING("TCP connection closed by sensor");
+        } else if ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)) {
+            return 0;
+        } else {
+            WARNING("read/recv fail: %s", string::StrError(errno).c_str());
         }
-    }
-    // Connection is broken
-    else if ((poll_fds_[0].revents & (POLLHUP | POLLERR)) != 0) {
+    } else if ((poll_fds_[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
         WARNING("poll() fail");
-    }
-    // Timeout, no data at the moment
-    else {
+    } else {
         return 0;
     }
 
@@ -269,6 +261,9 @@ void FixpositionDriver::StopDriver() {
 bool FixpositionDriver::Worker() {
     INFO("Driver running...");
 
+    using Clock = std::chrono::steady_clock;
+    constexpr auto tcp_idle_timeout = std::chrono::seconds(5);
+    auto last_receive = Clock::now();
     while (!worker_.ShouldAbort()) {
         // While we're connected to the sensor...
         if (IsConnected()) {
@@ -276,8 +271,13 @@ bool FixpositionDriver::Worker() {
             uint8_t buf[parser::MAX_ADD_SIZE];
             const std::size_t size = Read(buf, sizeof(buf), 337);
             if (size == 0) {
-                continue;  // try again
+                if (!serial_ && IsConnected() && (Clock::now() - last_receive >= tcp_idle_timeout)) {
+                    WARNING("No TCP data received for %ld seconds", static_cast<long>(tcp_idle_timeout.count()));
+                    Disconnect();
+                }
+                continue;
             }
+            last_receive = Clock::now();
             if (!parser_.Add(buf, size)) {
                 WARNING("Parser overflow");  // should not happen, as we respect the parser's limits (MAX_ADD_SIZE)
                 parser_.Reset();
@@ -311,7 +311,10 @@ bool FixpositionDriver::Worker() {
             if (worker_.Sleep(params_.reconnect_delay_ * 1000) == WaitRes::WOKEN) {
                 break;
             }
-            Connect();
+            if (Connect()) {
+                last_receive = Clock::now();
+                parser_.Reset();
+            }
         }
     }
     return true;
